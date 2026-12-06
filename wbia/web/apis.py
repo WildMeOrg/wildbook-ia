@@ -5,7 +5,6 @@ Dependencies: flask, tornado
 import logging
 import time
 import uuid as uuid_module
-import zipfile
 from io import BytesIO
 from os.path import exists, join
 
@@ -333,80 +332,6 @@ def image_upload(cleanup=True, **kwargs):
         ut.delete(upload_filepath)
 
     return gid
-
-
-@register_api('/api/upload/zip/', methods=['POST'])
-def image_upload_zip(**kwargs):
-    r"""
-    Returns the gid_list for image files submitted in a ZIP archive.  The image
-    archive should be flat (no folders will be scanned for images) and must be smaller
-    than 100 MB.  The archive can submit multiple images, ideally in JPEG format to save
-    space.  Duplicate image uploads will result in the duplicate images receiving
-    the same gid based on the hashed pixel values.
-
-    Args:
-        image_zip_archive (binary): the POST variable containing the binary
-            (multi-form) image archive data
-        **kwargs: Arbitrary keyword arguments; the kwargs are passed down to
-            the add_images function
-
-    Returns:
-        gid_list (list if rowids): the list of gids corresponding to the images
-            submitted.  The gids correspond to the image names sorted in
-            lexigraphical order.
-
-    RESTful:
-        Method: POST
-        URL:    /api/image/zip
-    """
-    ibs = current_app.ibs
-    # Get image archive
-    image_archive = request.files.get('image_zip_archive', None)
-    if image_archive is None:
-        raise IOError('Image archive not given')
-
-    # If the directory already exists, delete it
-    uploads_path = ibs.get_uploadsdir()
-    ut.ensuredir(uploads_path)
-    current_time = time.strftime('%Y_%m_%d_%H_%M_%S')
-
-    modifier = 1
-    upload_path = '%s' % (current_time)
-    while exists(upload_path):
-        upload_path = '%s_%04d' % (current_time, modifier)
-        modifier += 1
-
-    upload_path = join(uploads_path, upload_path)
-    ut.ensuredir(upload_path)
-
-    # Extract the content
-    try:
-        with zipfile.ZipFile(image_archive, 'r') as zfile:
-            zfile.extractall(upload_path)
-    except Exception:
-        ut.remove_dirs(upload_path)
-        raise IOError('Image archive extracton failed')
-
-    """
-    test to ensure Directory and utool do the same thing
-
-    from wbia.detecttools.directory import Directory
-    upload_path = ut.truepath('~/Pictures')
-    gpath_list1 = sorted(ut.list_images(upload_path, recursive=False, full=True))
-
-    direct = Directory(upload_path, include_file_extensions='images', recursive=False)
-    gpath_list = direct.files()
-    gpath_list = sorted(gpath_list)
-
-    assert gpath_list1 == gpath_list
-    """
-
-    gpath_list = sorted(ut.list_images(upload_path, recursive=False, full=True))
-    # direct = Directory(upload_path, include_file_extensions='images', recursive=False)
-    # gpath_list = direct.files()
-    # gpath_list = sorted(gpath_list)
-    gid_list = ibs.add_images(gpath_list, **kwargs)
-    return gid_list
 
 
 @register_api('/api/test/helloworld/', methods=['GET', 'POST', 'DELETE', 'PUT'])

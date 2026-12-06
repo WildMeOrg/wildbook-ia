@@ -128,6 +128,62 @@ def _parse_weights_from_cfg(url):
     return url.replace('.py', '.weights')
 
 
+# Entries in CONFIG_URL_DICT that are not detection models
+_NON_MODEL_TAGS = frozenset(['training_kit'])
+
+
+def _resolve_model_filepaths(config_filepath, weight_filepath):
+    """Resolve registered model tags to locally cached config and weight files.
+
+    SECURITY: a Lightnet config is a Python file that is executed when it is
+    loaded and the weights are unpickled by torch, so loading either one runs
+    whatever code the file contains.  These values can arrive straight from
+    web requests, so ONLY tags registered in CONFIG_URL_DICT are accepted;
+    they are never interpreted as filesystem paths.  To use a new model,
+    register its URL in CONFIG_URL_DICT.
+
+    Args:
+        config_filepath (str or None): a model tag (None is the default model)
+        weight_filepath (str or None): a model tag, or None to use the weights
+            that belong to config_filepath
+
+    Returns:
+        tuple: (config_filepath, weight_filepath) local paths in the app cache
+
+    Raises:
+        ValueError: if either value is not a registered model tag
+
+    Example:
+        >>> # DISABLE_DOCTEST
+        >>> from wbia.algo.detect.lightnet import _resolve_model_filepaths
+        >>> _resolve_model_filepaths('/tmp/evil.py', None)
+        Traceback (most recent call last):
+        ValueError: ...
+    """
+    for name, value in [
+        ('config_filepath', config_filepath),
+        ('weight_filepath', weight_filepath),
+    ]:
+        if value is not None and type(value) is not str:
+            raise ValueError('Lightnet %s must be a registered model tag' % (name,))
+        if value in _NON_MODEL_TAGS or value not in CONFIG_URL_DICT:
+            raise ValueError(
+                'Lightnet %s=%r is not a registered model tag; file paths are '
+                'not accepted' % (name, value)
+            )
+
+    config_url = CONFIG_URL_DICT[config_filepath]
+    if weight_filepath is None:
+        weight_config_url = config_url
+    else:
+        weight_config_url = CONFIG_URL_DICT[weight_filepath]
+    weight_url = _parse_weights_from_cfg(weight_config_url)
+
+    config_filepath = ut.grab_file_url(config_url, appname='lightnet', check_hash=True)
+    weight_filepath = ut.grab_file_url(weight_url, appname='lightnet', check_hash=True)
+    return config_filepath, weight_filepath
+
+
 def _parse_class_list(config_filepath):
     # Load classes from file into the class list
     params = ln.engine.HyperParameters.from_file(config_filepath)
@@ -291,24 +347,10 @@ def detect(
     Returns:
         iter
     """
-    # Get correct weight if specified with shorthand
-    config_url = None
-    if config_filepath in CONFIG_URL_DICT:
-        config_url = CONFIG_URL_DICT[config_filepath]
-        config_filepath = ut.grab_file_url(
-            config_url, appname='lightnet', check_hash=True
-        )
-
-    # Get correct weights if specified with shorthand
-    if weight_filepath in CONFIG_URL_DICT:
-        if weight_filepath is None and config_url is not None:
-            config_url_ = config_url
-        else:
-            config_url_ = CONFIG_URL_DICT[weight_filepath]
-        weight_url = _parse_weights_from_cfg(config_url_)
-        weight_filepath = ut.grab_file_url(
-            weight_url, appname='lightnet', check_hash=True
-        )
+    # Only registered model tags are accepted, never caller-supplied file paths
+    config_filepath, weight_filepath = _resolve_model_filepaths(
+        config_filepath, weight_filepath
+    )
 
     assert exists(config_filepath)
     config_filepath = ut.truepath(config_filepath)

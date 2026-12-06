@@ -6000,11 +6000,6 @@ def upload(*args, **kwargs):
     return appf.template(None, 'upload', **embedded)
 
 
-@register_route('/upload/zip/', methods=['GET'])
-def upload_zip(**kwargs):
-    return appf.template(None, 'zip')
-
-
 @register_route('/dbinfo/', methods=['GET'])
 def dbinfo(**kwargs):
     try:
