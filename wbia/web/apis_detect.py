@@ -543,6 +543,9 @@ def detect_cnn_yolo(ibs, gid_list, model_tag=None, commit=True, testing=False, *
 
     config_str_list = ['config_filepath', 'weight_filepath'] + list(config.keys())
     for config_str in config_str_list:
+        if config_str == 'algo':
+            # The route decides the detector; a request cannot switch it
+            continue
         if config_str in kwargs:
             config[config_str] = kwargs[config_str]
 
@@ -583,9 +586,21 @@ def models_cnn_lightnet(ibs, **kwargs):
     def identity(x):
         return x
 
-    from wbia.algo.detect.lightnet import CONFIG_URL_DICT, _parse_class_list
+    from wbia.algo.detect.lightnet import (
+        _NON_MODEL_TAGS,
+        CONFIG_URL_DICT,
+        _parse_class_list,
+    )
 
-    model_dict = ibs.models_cnn(CONFIG_URL_DICT, identity, _parse_class_list, **kwargs)
+    # Parsing a Lightnet config executes it: only list registered models, and
+    # only from files whose hash has been checked against the repository.
+    kwargs.pop('check_hash', None)
+    config_dict = {
+        tag: url for tag, url in CONFIG_URL_DICT.items() if tag not in _NON_MODEL_TAGS
+    }
+    model_dict = ibs.models_cnn(
+        config_dict, identity, _parse_class_list, check_hash=True, **kwargs
+    )
     return model_dict
 
 
@@ -811,6 +826,9 @@ def detect_cnn_lightnet(
 
     config_str_list = ['config_filepath', 'weight_filepath'] + list(config.keys())
     for config_str in config_str_list:
+        if config_str == 'algo':
+            # The route decides the detector; a request cannot switch it
+            continue
         if config_str in kwargs:
             config[config_str] = kwargs[config_str]
 

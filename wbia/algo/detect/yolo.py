@@ -112,6 +112,32 @@ def detect_gid_list(ibs, gid_list, downsample=False, **kwargs):
         yield (gid, gpath, result_list)
 
 
+def _registered_model_tags():
+    """The model tags PyDarknet knows how to download (empty if unavailable)."""
+    try:
+        from pydarknet._pydarknet import CONFIG_URL_DICT
+    except ImportError:
+        return {}
+    return CONFIG_URL_DICT
+
+
+def _assert_registered_models(**model_values):
+    """Reject anything that is not a registered PyDarknet model tag.
+
+    SECURITY: these values can arrive straight from web requests, so they are
+    never interpreted as filesystem paths.  None selects the default model.
+    """
+    registry = _registered_model_tags()
+    for name, value in model_values.items():
+        if value is None:
+            continue
+        if type(value) is not str or value not in registry:
+            raise ValueError(
+                'YOLO %s=%r is not a registered model tag; file paths are not '
+                'accepted' % (name, value)
+            )
+
+
 def detect(
     gpath_list, detector=None, config_filepath=None, weights_filepath=None, **kwargs
 ):
@@ -146,6 +172,20 @@ def detect(
     # Run detection
     if detector is None:
         classes_filepath = kwargs.pop('classes_filepath', None)
+        # The depcache config spells these without the plural
+        weight_filepath = kwargs.pop('weight_filepath', None)
+        class_filepath = kwargs.pop('class_filepath', None)
+        _assert_registered_models(
+            config_filepath=config_filepath,
+            weights_filepath=weights_filepath,
+            classes_filepath=classes_filepath,
+            weight_filepath=weight_filepath,
+            class_filepath=class_filepath,
+        )
+        if weights_filepath is None:
+            weights_filepath = weight_filepath
+        if classes_filepath is None:
+            classes_filepath = class_filepath
         verbose = kwargs.get('verbose', False)
         detector = pydarknet.Darknet_YOLO_Detector(
             config_filepath=config_filepath,
