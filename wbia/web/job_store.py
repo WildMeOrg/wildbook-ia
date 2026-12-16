@@ -7,7 +7,31 @@ single-writer (the collector process) but WAL mode allows concurrent
 readers, enabling future direct reads from web threads.
 """
 import json
+import logging
 import sqlite3
+import time
+
+logger = logging.getLogger('wbia')
+
+# How long JobStore() keeps retrying to open a database that another
+# connection has locked before giving up.  Pass ``open_timeout=None`` to
+# retry forever.
+DEFAULT_OPEN_TIMEOUT = 5.0
+
+_SQLITE_BUSY = 5
+_SQLITE_LOCKED = 6
+
+
+def _is_contention_error(ex):
+    """True if *ex* means "another connection holds a lock, try again"."""
+    if not isinstance(ex, sqlite3.OperationalError):
+        return False
+    # sqlite_errorcode is Python 3.11+; fall back to the message on 3.10.
+    code = getattr(ex, 'sqlite_errorcode', None)
+    if code is not None:
+        return (code & 0xFF) in (_SQLITE_BUSY, _SQLITE_LOCKED)
+    message = str(ex).lower()
+    return 'locked' in message or 'busy' in message
 
 
 _SCHEMA_SQL = """
@@ -52,20 +76,68 @@ class JobStore:
     ----------
     db_path : str
         Path to the SQLite database file (e.g. ``shelves/jobs.db``).
+    open_timeout : float or None
+        Seconds to keep retrying while another connection has the database
+        locked.  ``None`` retries forever (used by the collector, which
+        cannot do anything without its store).
+
+    Opening can hit lock contention that SQLite reports immediately,
+    without waiting for the busy timeout (for example while another
+    process is switching the file to WAL mode, recovering the WAL, or
+    running startup maintenance).  Each attempt therefore uses a fresh
+    connection and is retried until *open_timeout* runs out.
     """
 
-    def __init__(self, db_path):
+    def __init__(self, db_path, open_timeout=DEFAULT_OPEN_TIMEOUT):
         self.db_path = db_path
-        self._conn = sqlite3.connect(
+        self._conn = None
+        deadline = None if open_timeout is None else time.monotonic() + open_timeout
+        delay = 0.05
+        attempt = 0
+        while True:
+            attempt += 1
+            remaining = None if deadline is None else deadline - time.monotonic()
+            try:
+                self._conn = self._open(db_path, remaining)
+                return
+            except Exception as ex:
+                if not _is_contention_error(ex):
+                    raise
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    raise
+                logger.warning(
+                    '[job_store] %s is locked by another connection '
+                    '(attempt %d: %s), retrying', db_path, attempt, ex,
+                )
+                if remaining is not None:
+                    delay = min(delay, remaining)
+                time.sleep(delay)
+                delay = min(delay * 2, 5.0)
+
+    @staticmethod
+    def _open(db_path, remaining):
+        """One attempt at opening and initialising the database."""
+        # Never let a single attempt wait past the caller's deadline.
+        wait = 5.0 if remaining is None else max(0.0, min(5.0, remaining))
+        conn = sqlite3.connect(
             db_path,
+            timeout=wait,
             check_same_thread=False,
             isolation_level='DEFERRED',
         )
-        self._conn.execute('PRAGMA journal_mode=WAL')
-        self._conn.execute('PRAGMA busy_timeout=5000')
-        self._conn.execute('PRAGMA synchronous=NORMAL')
-        self._conn.executescript(_SCHEMA_SQL)
-        self._conn.commit()
+        try:
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('PRAGMA synchronous=NORMAL')
+            conn.executescript(_SCHEMA_SQL)
+            conn.commit()
+            # Normal operation waits up to 5s on a busy database, whatever
+            # was left of the open deadline above.
+            conn.execute('PRAGMA busy_timeout=5000')
+        except BaseException:
+            conn.close()
+            raise
+        return conn
 
     def close(self):
         if self._conn is not None:

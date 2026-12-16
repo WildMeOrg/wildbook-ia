@@ -51,6 +51,7 @@ Notes:
     python -m wbia.web.job_engine job_engine_tester --fg
 """
 import multiprocessing
+import multiprocessing.connection
 import os
 import random
 import re
@@ -501,6 +502,30 @@ def job_engine_tester():
     print('FINISHED TEST SCRIPT')
 
 
+def _process_alive(proc):
+    """True if the ``multiprocessing.Process`` *proc* is still running.
+
+    ``os.kill(pid, 0)`` is not enough: it succeeds for a process that has
+    exited but has not been reaped (a zombie), so a dead collector kept
+    being reported as alive.  ``proc.is_alive()`` cannot be used either,
+    because it relies on waitpid(), which only works in the parent, and
+    this is called from Gunicorn workers forked after the processes were
+    started.  The process sentinel becomes ready when the process exits and
+    is inherited across fork, so it works from any of them.
+    """
+    if proc is None:
+        return False
+    try:
+        sentinel = proc.sentinel
+    except Exception:
+        # Never started, or already closed
+        return False
+    try:
+        return not multiprocessing.connection.wait([sentinel], timeout=0)
+    except Exception:
+        return False
+
+
 def spawn_background_process(func, *args, **kwargs):
     import utool as ut
 
@@ -525,6 +550,10 @@ class JobBackend(object):
         self.engine_procs = None
         self.collect_queue_proc = None
         self.collect_proc = None
+        # Set by collector_loop once it has opened its job store and is
+        # about to consume messages.  A collector that is running but not
+        # ready records nothing, so it is not reported as alive.
+        self.collect_ready = multiprocessing.Event()
         # --
         only_engine = ut.get_argflag('--only-engine')
         self.spawn_collector = not only_engine
@@ -619,7 +648,11 @@ class JobBackend(object):
 
         if self.spawn_collector:
             self.collect_proc = _spawner(
-                collector_loop, self.port_dict, dbdir, containerized
+                collector_loop,
+                self.port_dict,
+                dbdir,
+                containerized,
+                ready_event=self.collect_ready,
             )
 
         if self.spawn_engine:
@@ -660,24 +693,12 @@ class JobBackend(object):
     def get_process_alive_status(self):
         """Check if background processes are alive.
 
-        Uses os.kill(pid, 0) instead of proc.is_alive() because
-        is_alive() relies on waitpid(), which only works for direct
-        children.  After Gunicorn fork(), the worker process cannot
-        waitpid() on the master's children (engine, collector).
+        See ``_process_alive`` for why this is neither proc.is_alive() nor
+        os.kill(pid, 0).  The collector additionally has to have finished
+        starting: until then it consumes no messages, so jobs would be
+        accepted but never recorded.
         """
-        import os
-
-        def _pid_alive(proc):
-            try:
-                pid = proc.pid
-                if pid is None:
-                    return False
-                os.kill(pid, 0)
-                return True
-            except (ProcessLookupError, PermissionError):
-                return False
-            except Exception:
-                return False
+        _pid_alive = _process_alive
 
         status_dict = {}
 
@@ -686,7 +707,9 @@ class JobBackend(object):
             status_dict['collect_queue'] = _pid_alive(self.collect_queue_proc)
 
         if self.spawn_collector:
-            status_dict['collector'] = _pid_alive(self.collect_proc)
+            status_dict['collector'] = (
+                _pid_alive(self.collect_proc) and self.collect_ready.is_set()
+            )
 
         if self.spawn_engine:
             for lane in self.engine_procs:
@@ -1994,7 +2017,7 @@ def on_engine_request(
     return engine_result
 
 
-def collector_loop(port_dict, dbdir, containerized):
+def collector_loop(port_dict, dbdir, containerized, ready_event=None):
     """
     Service that stores completed algorithm results.
 
@@ -2017,7 +2040,14 @@ def collector_loop(port_dict, dbdir, containerized):
     shelve_path = ibs.get_shelves_path()
     ut.ensuredir(shelve_path)
 
-    job_store = JobStore(join(shelve_path, 'jobs.db'))
+    # Startup recovery in the main process works on the same database at
+    # the same time and can hold it locked.  The collector is the only
+    # process that records jobs and nothing restarts it, so wait for the
+    # database for as long as it takes instead of dying.
+    job_store = JobStore(join(shelve_path, 'jobs.db'), open_timeout=None)
+
+    if ready_event is not None:
+        ready_event.set()
 
     try:
         while True:
