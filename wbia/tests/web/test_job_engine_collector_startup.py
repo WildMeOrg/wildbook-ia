@@ -16,6 +16,7 @@ endpoint kept reporting ``collector: True`` for the dead (zombie) process.
 import multiprocessing
 import os
 import select
+import signal
 import sqlite3
 import time
 
@@ -39,6 +40,7 @@ class _FakeClock(object):
 
     def sleep(self, seconds):
         self.sleeps.append(seconds)
+        assert len(self.sleeps) < 10000, 'retry loop is not terminating'
         self.now += seconds
 
 
@@ -87,12 +89,16 @@ def test_open_waits_for_a_real_lock_to_be_released(tmp_path, monkeypatch):
     holder.execute('BEGIN IMMEDIATE')
     released = []
 
-    def _release_instead_of_sleeping(seconds):
-        if not released:
-            holder.execute('COMMIT')
-        released.append(seconds)
+    class _ReleasingClock(object):
+        monotonic = staticmethod(time.monotonic)
 
-    monkeypatch.setattr(job_store.time, 'sleep', _release_instead_of_sleeping)
+        @staticmethod
+        def sleep(seconds):
+            if not released:
+                holder.execute('COMMIT')
+            released.append(seconds)
+
+    monkeypatch.setattr(job_store, 'time', _ReleasingClock)
     try:
         store = JobStore(db_path, open_timeout=WAIT)
     finally:
@@ -153,13 +159,18 @@ def test_default_gives_up_but_unlimited_keeps_waiting(tmp_path, monkeypatch):
 
 
 def test_open_does_not_retry_other_errors(tmp_path, monkeypatch):
-    clock = _FakeClock()
-    monkeypatch.setattr(job_store, 'time', clock)
+    class _NoRetryClock(object):
+        monotonic = staticmethod(time.monotonic)
+
+        @staticmethod
+        def sleep(seconds):
+            pytest.fail('retried an error that is not lock contention')
+
+    monkeypatch.setattr(job_store, 'time', _NoRetryClock)
     missing_dir = str(tmp_path / 'does-not-exist' / 'jobs.db')
     with pytest.raises(sqlite3.OperationalError) as excinfo:
         JobStore(missing_dir, open_timeout=None)
     assert not job_store._is_contention_error(excinfo.value)
-    assert clock.sleeps == []
 
 
 # ------------------------------------------------------------------
@@ -311,11 +322,14 @@ def _alive_as_seen_by_a_forked_non_parent(proc):
     os.close(write_fd)
     try:
         readable, _, _ = select.select([read_fd], [], [], WAIT)
-        assert readable, 'forked observer did not answer'
-        answer = os.read(read_fd, 1)
+        if not readable:
+            os.kill(pid, signal.SIGKILL)
+        answer = os.read(read_fd, 1) if readable else b''
     finally:
         os.close(read_fd)
-        os.waitpid(pid, 0)
+        _, status = os.waitpid(pid, 0)
+    assert readable, 'forked observer did not answer'
+    assert status == 0, 'forked observer exited with status %r' % (status,)
     assert answer in (b'0', b'1'), 'forked observer failed: %r' % (answer,)
     return answer == b'1'
 
@@ -353,15 +367,40 @@ def test_process_alive_for_missing_or_unstarted_process():
     assert job_engine._process_alive(multiprocessing.Process(target=time.sleep)) is False
 
 
-def test_collector_not_reported_alive_until_ready():
-    backend = _bare_backend()
+def _signal_ready_then_wait(ready_event, stop_event):
+    ready_event.set()
+    stop_event.wait(WAIT)
+
+
+def test_collector_reported_alive_only_when_running_and_ready():
+    """A real JobBackend: its own readiness event, set by a child process."""
+    backend = job_engine.JobBackend(use_static_ports=True)
+    backend.spawn_queue = False
+    backend.spawn_engine = False
+    backend.spawn_collector = True
+    stop = multiprocessing.Event()
+
+    # Running, but it has not signalled readiness
     backend.collect_proc = multiprocessing.Process(target=time.sleep, args=(3600,))
     backend.collect_proc.start()
     try:
         assert backend.get_process_alive_status() == {'collector': False}
-        backend.collect_ready.set()
-        assert backend.get_process_alive_status() == {'collector': True}
     finally:
         _stop(backend.collect_proc)
-    # Ready but dead is still dead
+
+    backend.collect_proc = multiprocessing.Process(
+        target=_signal_ready_then_wait, args=(backend.collect_ready, stop)
+    )
+    backend.collect_proc.start()
+    try:
+        # Running and ready: the event set in the child is seen here
+        assert backend.collect_ready.wait(WAIT)
+        assert backend.get_process_alive_status() == {'collector': True}
+        # Ready, then died without being reaped (the production state)
+        stop.set()
+        _wait_until_exited_without_reaping(backend.collect_proc.pid)
+        os.kill(backend.collect_proc.pid, 0)
+        assert backend.get_process_alive_status() == {'collector': False}
+    finally:
+        _stop(backend.collect_proc)
     assert backend.get_process_alive_status() == {'collector': False}
