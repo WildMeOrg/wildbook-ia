@@ -513,15 +513,9 @@ def _process_alive(proc):
     started.  The process sentinel becomes ready when the process exits and
     is inherited across fork, so it works from any of them.
     """
-    if proc is None:
-        return False
     try:
-        sentinel = proc.sentinel
-    except Exception:
-        # Never started, or already closed
-        return False
-    try:
-        return not multiprocessing.connection.wait([sentinel], timeout=0)
+        # proc.sentinel raises if the process was never started or is closed
+        return not multiprocessing.connection.wait([proc.sentinel], timeout=0)
     except Exception:
         return False
 
@@ -698,24 +692,22 @@ class JobBackend(object):
         starting: until then it consumes no messages, so jobs would be
         accepted but never recorded.
         """
-        _pid_alive = _process_alive
-
         status_dict = {}
 
         if self.spawn_queue:
-            status_dict['engine_queue'] = _pid_alive(self.engine_queue_proc)
-            status_dict['collect_queue'] = _pid_alive(self.collect_queue_proc)
+            status_dict['engine_queue'] = _process_alive(self.engine_queue_proc)
+            status_dict['collect_queue'] = _process_alive(self.collect_queue_proc)
 
         if self.spawn_collector:
             status_dict['collector'] = (
-                _pid_alive(self.collect_proc) and self.collect_ready.is_set()
+                _process_alive(self.collect_proc) and self.collect_ready.is_set()
             )
 
         if self.spawn_engine:
             for lane in self.engine_procs:
                 for id_, engine in enumerate(self.engine_procs[lane]):
                     engine_str = 'engine.{}.{}'.format(lane, id_)
-                    status_dict[engine_str] = _pid_alive(engine)
+                    status_dict[engine_str] = _process_alive(engine)
 
         return status_dict
 

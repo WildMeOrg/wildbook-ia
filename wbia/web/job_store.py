@@ -20,18 +20,26 @@ DEFAULT_OPEN_TIMEOUT = 5.0
 
 _SQLITE_BUSY = 5
 _SQLITE_LOCKED = 6
+_CONTENTION_MESSAGES = (
+    'database is locked',
+    'database table is locked',
+    'database schema is locked',
+)
 
 
 def _is_contention_error(ex):
     """True if *ex* means "another connection holds a lock, try again"."""
     if not isinstance(ex, sqlite3.OperationalError):
         return False
-    # sqlite_errorcode is Python 3.11+; fall back to the message on 3.10.
+    # sqlite_errorcode is Python 3.11+; fall back to SQLite's own messages
+    # for SQLITE_BUSY / SQLITE_LOCKED on 3.10.  Matched exactly (allowing
+    # the ": <name>" detail SQLite may append) so that an unrelated error
+    # that merely mentions "locked" or "busy" is never retried.
     code = getattr(ex, 'sqlite_errorcode', None)
     if code is not None:
         return (code & 0xFF) in (_SQLITE_BUSY, _SQLITE_LOCKED)
-    message = str(ex).lower()
-    return 'locked' in message or 'busy' in message
+    message = str(ex).split(':', 1)[0].strip()
+    return message in _CONTENTION_MESSAGES
 
 
 _SCHEMA_SQL = """
@@ -85,7 +93,8 @@ class JobStore:
     without waiting for the busy timeout (for example while another
     process is switching the file to WAL mode, recovering the WAL, or
     running startup maintenance).  Each attempt therefore uses a fresh
-    connection and is retried until *open_timeout* runs out.
+    connection and is retried until *open_timeout* runs out; one last
+    attempt is made when it does.
     """
 
     def __init__(self, db_path, open_timeout=DEFAULT_OPEN_TIMEOUT):
@@ -96,9 +105,8 @@ class JobStore:
         attempt = 0
         while True:
             attempt += 1
-            remaining = None if deadline is None else deadline - time.monotonic()
             try:
-                self._conn = self._open(db_path, remaining)
+                self._conn = self._open(db_path)
                 return
             except Exception as ex:
                 if not _is_contention_error(ex):
@@ -110,19 +118,20 @@ class JobStore:
                     '[job_store] %s is locked by another connection '
                     '(attempt %d: %s), retrying', db_path, attempt, ex,
                 )
-                if remaining is not None:
-                    delay = min(delay, remaining)
-                time.sleep(delay)
-                delay = min(delay * 2, 5.0)
+            time.sleep(delay if remaining is None else min(delay, remaining))
+            delay = min(delay * 2, 5.0)
 
     @staticmethod
-    def _open(db_path, remaining):
-        """One attempt at opening and initialising the database."""
-        # Never let a single attempt wait past the caller's deadline.
-        wait = 5.0 if remaining is None else max(0.0, min(5.0, remaining))
+    def _open(db_path):
+        """One attempt at opening and initialising the database.
+
+        Fails immediately on a locked database (``timeout=0``): the retry
+        loop in ``__init__`` owns the waiting, so the deadline holds however
+        many statements run here.
+        """
         conn = sqlite3.connect(
             db_path,
-            timeout=wait,
+            timeout=0,
             check_same_thread=False,
             isolation_level='DEFERRED',
         )
@@ -130,9 +139,7 @@ class JobStore:
             conn.execute('PRAGMA journal_mode=WAL')
             conn.execute('PRAGMA synchronous=NORMAL')
             conn.executescript(_SCHEMA_SQL)
-            conn.commit()
-            # Normal operation waits up to 5s on a busy database, whatever
-            # was left of the open deadline above.
+            # Normal operation waits up to 5s on a busy database
             conn.execute('PRAGMA busy_timeout=5000')
         except BaseException:
             conn.close()
