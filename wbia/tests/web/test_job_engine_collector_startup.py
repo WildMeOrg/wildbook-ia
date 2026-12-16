@@ -243,18 +243,12 @@ def test_collector_opens_store_without_limit_then_signals_ready(tmp_path, monkey
     ]
 
 
-def _bare_backend():
-    backend = object.__new__(job_engine.JobBackend)
+def _collector_only_backend():
+    """A real JobBackend that would start nothing but the collector."""
+    backend = job_engine.JobBackend(use_static_ports=True)
     backend.spawn_queue = False
     backend.spawn_engine = False
     backend.spawn_collector = True
-    backend.fg_engine = False
-    backend.engine_procs = None
-    backend.engine_queue_proc = None
-    backend.collect_queue_proc = None
-    backend.collect_proc = None
-    backend.port_dict = {'collect_push_url': 'tcp://127.0.0.1:1'}
-    backend.collect_ready = multiprocessing.Event()
     return backend
 
 
@@ -273,7 +267,7 @@ def test_backend_hands_its_ready_event_to_the_collector(monkeypatch):
         return _Proc()
 
     monkeypatch.setattr(job_engine, 'spawn_background_process', _spawn)
-    backend = _bare_backend()
+    backend = _collector_only_backend()
     backend.initialize_background_processes(dbdir='/some/db', containerized=True)
 
     assert len(spawned) == 1
@@ -309,13 +303,17 @@ def _wait_until_exited_without_reaping(pid):
 
 
 def _alive_as_seen_by_a_forked_non_parent(proc):
-    """Evaluate _process_alive in a forked process, like a Gunicorn worker."""
+    return _in_a_forked_non_parent(lambda: job_engine._process_alive(proc))
+
+
+def _in_a_forked_non_parent(check):
+    """Evaluate *check* in a forked process, like a Gunicorn worker."""
     read_fd, write_fd = os.pipe()
     pid = os.fork()
     if pid == 0:
         answer = b'E'
         try:
-            answer = b'1' if job_engine._process_alive(proc) else b'0'
+            answer = b'1' if check() else b'0'
         finally:
             os.write(write_fd, answer)
             os._exit(0)
@@ -374,21 +372,25 @@ def _signal_ready_then_wait(ready_event, stop_event):
 
 def test_collector_reported_alive_only_when_running_and_ready():
     """A real JobBackend: its own readiness event, set by a child process."""
-    backend = job_engine.JobBackend(use_static_ports=True)
-    backend.spawn_queue = False
-    backend.spawn_engine = False
-    backend.spawn_collector = True
+    backend = _collector_only_backend()
+    # fork: os.waitid() below needs this process to be the child's parent
+    ctx = multiprocessing.get_context('fork')
     stop = multiprocessing.Event()
 
+    def _status_from_non_parent(expected):
+        return _in_a_forked_non_parent(
+            lambda: backend.get_process_alive_status() == {'collector': expected}
+        )
+
     # Running, but it has not signalled readiness
-    backend.collect_proc = multiprocessing.Process(target=time.sleep, args=(3600,))
+    backend.collect_proc = ctx.Process(target=time.sleep, args=(3600,))
     backend.collect_proc.start()
     try:
         assert backend.get_process_alive_status() == {'collector': False}
     finally:
         _stop(backend.collect_proc)
 
-    backend.collect_proc = multiprocessing.Process(
+    backend.collect_proc = ctx.Process(
         target=_signal_ready_then_wait, args=(backend.collect_ready, stop)
     )
     backend.collect_proc.start()
@@ -396,10 +398,12 @@ def test_collector_reported_alive_only_when_running_and_ready():
         # Running and ready: the event set in the child is seen here
         assert backend.collect_ready.wait(WAIT)
         assert backend.get_process_alive_status() == {'collector': True}
+        assert _status_from_non_parent(True)
         # Ready, then died without being reaped (the production state)
         stop.set()
         _wait_until_exited_without_reaping(backend.collect_proc.pid)
         os.kill(backend.collect_proc.pid, 0)
+        assert _status_from_non_parent(False)
         assert backend.get_process_alive_status() == {'collector': False}
     finally:
         _stop(backend.collect_proc)
